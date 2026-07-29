@@ -1,0 +1,8 @@
+.terraform/
+.npm/
+*.tfstate
+*.tfstate.*
+*.tfvars.local
+tfplan.binary
+plan.json
+crash.log

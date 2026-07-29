@@ -1,0 +1,227 @@
+name: Terraform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Nightly ephemeral apply/verify/destroy. Skipped automatically when no AWS
+    # role is configured.
+    - cron: "0 18 * * *" # 02:00 SGT
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required for OIDC role assumption; harmless when unused
+  pull-requests: write
+
+env:
+  TF_VERSION: "1.9.8"
+  CONFTEST_VERSION: "0.56.0"
+  AWS_REGION: ap-southeast-1
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Determines whether the AWS-dependent tiers can run. `secrets` cannot be
+  # referenced from a job-level `if:`, so the answer is computed here and
+  # consumed as a job output.
+  # ---------------------------------------------------------------------------
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      aws_ready: ${{ steps.check.outputs.aws_ready }}
+    steps:
+      - id: check
+        env:
+          ROLE_ARN: ${{ secrets.AWS_CI_ROLE_ARN }}
+        run: |
+          if [ -n "$ROLE_ARN" ]; then
+            echo "aws_ready=true" >> "$GITHUB_OUTPUT"
+            echo "AWS role configured — plan and nightly tiers enabled."
+          else
+            echo "aws_ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::AWS_CI_ROLE_ARN not set. Static and policy-unit tiers will run; plan/apply tiers are skipped."
+          fi
+
+  # ---------------------------------------------------------------------------
+  # TIER 1 — static. No credentials, no cost, ~90s. Required on every PR.
+  # ---------------------------------------------------------------------------
+  static:
+    name: Tier 1 — static analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform -chdir=infra fmt -check -recursive -diff
+
+      # -backend=false: validation needs the provider schema, not remote state,
+      # so this works with no credentials at all.
+      - name: terraform init (no backend)
+        run: terraform -chdir=infra init -backend=false -input=false
+
+      - name: terraform validate
+        run: terraform -chdir=infra validate
+
+      - name: Install conftest
+        run: |
+          curl -sSfL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin conftest
+          conftest --version
+
+      # The policy rules are themselves code, and untested policy is how a gate
+      # silently stops gating. These unit tests need no AWS access, so the KMS
+      # and RDS rules are verified on every PR regardless of credentials.
+      - name: Policy unit tests (rego)
+        run: conftest verify --policy policy
+
+  # ---------------------------------------------------------------------------
+  # TIER 1b — third-party IaC scanners. Advisory on PRs, blocking on main.
+  # ---------------------------------------------------------------------------
+  scanners:
+    name: Tier 1b — Checkov & tfsec
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: infra
+          framework: terraform
+          quiet: true
+          output_format: cli
+
+      - name: tfsec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: infra
+          soft_fail: false
+
+  # ---------------------------------------------------------------------------
+  # TIER 2 — plan + policy evaluation against real AWS. Read-only, ~3 min, $0.
+  # This is where KMS and IAM misconfiguration is actually caught: an emulator
+  # cannot do it, because emulators do not enforce key policies.
+  # ---------------------------------------------------------------------------
+  plan:
+    name: Tier 2 — plan & policy gate
+    runs-on: ubuntu-latest
+    needs: [preflight, static]
+    if: needs.preflight.outputs.aws_ready == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [ci, prod]
+    steps:
+      - uses: actions/checkout@v4
+
+      # No long-lived access keys. The role is assumed via OIDC and the
+      # credentials expire with the job.
+      - name: Assume AWS role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: tf-plan-${{ github.run_id }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: |
+          terraform -chdir=infra init -input=false \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ matrix.environment }}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true"
+
+      - name: terraform plan
+        run: |
+          terraform -chdir=infra plan -input=false -lock=false \
+            -var-file="envs/${{ matrix.environment }}.tfvars" \
+            -out=tfplan.binary
+
+      - name: Convert plan to JSON
+        run: terraform -chdir=infra show -json tfplan.binary > plan.json
+
+      - name: Install conftest
+        run: |
+          curl -sSfL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin conftest
+
+      - name: Policy gate
+        run: conftest test --policy policy --all-namespaces plan.json
+
+      # The binary plan can contain resource attributes; retained briefly and
+      # never exposed as a PR comment.
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.environment }}
+          path: infra/tfplan.binary
+          retention-days: 5
+
+  # ---------------------------------------------------------------------------
+  # TIER 3 — ephemeral apply, encryption proof, destroy. Nightly only.
+  # Costs real money; never runs on a PR.
+  # ---------------------------------------------------------------------------
+  ephemeral:
+    name: Tier 3 — apply, verify, destroy
+    runs-on: ubuntu-latest
+    needs: [preflight, plan]
+    if: >-
+      needs.preflight.outputs.aws_ready == 'true' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    environment: sandbox # gate with a required reviewer if desired
+    concurrency:
+      group: ephemeral-ci
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assume AWS role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_SANDBOX_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: tf-ephemeral-${{ github.run_id }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: |
+          terraform -chdir=infra init -input=false \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=ephemeral/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true"
+
+      - name: terraform apply
+        run: |
+          terraform -chdir=infra apply -input=false -auto-approve \
+            -var-file="envs/ci.tfvars"
+
+      - name: Verify encryption end to end
+        run: bash tests/verify-encryption.sh
+
+      # `always()` so a failed verification still tears the stack down. Without
+      # it, one bad night leaves an RDS instance billing until someone notices.
+      - name: terraform destroy
+        if: always()
+        run: |
+          terraform -chdir=infra destroy -input=false -auto-approve \
+            -var-file="envs/ci.tfvars"
