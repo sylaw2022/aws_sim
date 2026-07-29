@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+#
+# tf-gate — run this repo's Terraform gate against ANY Terraform directory.
+#
+# Tier A (static)  needs no AWS credentials: fmt, validate, Checkov, tfsec.
+# Tier B (policy)  needs a plan. A plan needs real AWS credentials, because the
+#                  AWS provider resolves data sources at plan time --
+#                  `data "aws_caller_identity"` calls STS and no provider skip
+#                  flag avoids it. There is no offline path to a plan; supply
+#                  credentials, or feed a plan JSON produced elsewhere with
+#                  --plan-json.
+#
+# The target directory is never modified. Everything runs against a copy.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+POLICY_DIR="$REPO/policy"
+TARGET=""
+VAR_FILE=""
+PLAN_JSON=""
+STATIC_ONLY=0
+EXTRA_VARS=()
+
+die() { printf '\033[31mtf-gate: %s\033[0m\n' "$*" >&2; exit 2; }
+hdr() { printf '\n\033[1m=== %s ===\033[0m\n' "$*"; }
+skip() { printf '\033[33m  SKIP\033[0m %s\n' "$*"; }
+ok()  { printf '\033[32m  OK\033[0m   %s\n' "$*"; }
+bad() { printf '\033[31m  FAIL\033[0m %s\n' "$*"; }
+
+usage() {
+	cat <<'EOF'
+Usage: tf-gate <target-dir> [options]
+
+  --var-file FILE    tfvars passed to the plan (repeatable)
+  --var K=V          single variable passed to the plan (repeatable)
+  --plan-json FILE   evaluate this `terraform show -json` output; skips planning
+  --static-only      tier A only; never touches AWS
+  --policy DIR       policy directory (default: <repo>/policy)
+  -h, --help         this message
+
+Exit: 0 all gates passed · 1 a gate failed · 2 usage or setup error
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-h|--help) usage; exit 0 ;;
+		--var-file) VAR_FILE="${VAR_FILE} -var-file=$(readlink -f "$2")"; shift 2 ;;
+		--var) EXTRA_VARS+=("-var" "$2"); shift 2 ;;
+		--plan-json) PLAN_JSON="$(readlink -f "$2")"; shift 2 ;;
+		--static-only) STATIC_ONLY=1; shift ;;
+		--policy) POLICY_DIR="$(readlink -f "$2")"; shift 2 ;;
+		-*) die "unknown option: $1" ;;
+		*) [ -z "$TARGET" ] || die "more than one target given"; TARGET="$(readlink -f "$1")"; shift ;;
+	esac
+done
+
+[ -n "$TARGET" ] || { usage; exit 2; }
+[ -d "$TARGET" ] || die "not a directory: $TARGET"
+command -v terraform >/dev/null || die "terraform not on PATH"
+[ -d "$POLICY_DIR" ] || die "policy dir not found: $POLICY_DIR"
+
+if ! compgen -G "$TARGET"/*.tf >/dev/null; then
+	die "no .tf files directly in $TARGET (point at the root module, not the repo root)"
+fi
+
+# A root module commonly sources sibling modules by relative path
+# (source = "../../modules/x"). Copying only the target would leave those
+# dangling, so copy from whichever ancestor covers the deepest such reference
+# and run in the mirrored subdirectory.
+DEPTH=0
+while IFS= read -r src; do
+	d="$(grep -o '\.\./' <<<"$src" | wc -l)"
+	[ "$d" -gt "$DEPTH" ] && DEPTH="$d"
+done < <(grep -rhoE 'source[[:space:]]*=[[:space:]]*"(\.\./)+[^"]*"' "$TARGET" --include='*.tf' 2>/dev/null || true)
+
+ANCESTOR="$TARGET"
+for _ in $(seq 1 "$DEPTH"); do ANCESTOR="$(dirname "$ANCESTOR")"; done
+[ "$ANCESTOR" = "/" ] && die "relative module sources escape to /; point at a checked-out tree"
+RELPATH="${TARGET#"$ANCESTOR"}"; RELPATH="${RELPATH#/}"
+
+if [ "$DEPTH" -gt 0 ]; then
+	printf '\033[2m  (relative module sources reach %s level(s) up; copying from %s)\033[0m\n' \
+		"$DEPTH" "$ANCESTOR"
+fi
+
+WORKROOT="$(mktemp -d)"
+trap 'rm -rf "$WORKROOT"' EXIT
+tar -C "$ANCESTOR" --exclude='.terraform' --exclude='.git' --exclude='*.tfstate*' \
+	--exclude='node_modules' --exclude='.venv' -cf - . | tar -C "$WORKROOT" -xf -
+WORK="${WORKROOT}${RELPATH:+/$RELPATH}"
+
+FAILED=0
+note() { bad "$1"; FAILED=1; }
+
+# --- Tier A: static, no credentials ---------------------------------------
+
+hdr "Tier A — static analysis (no AWS)"
+
+if terraform -chdir="$WORK" fmt -check -recursive >/dev/null 2>&1; then
+	ok "terraform fmt"
+else
+	note "terraform fmt -check (run 'terraform fmt -recursive' in the target)"
+fi
+
+if initout=$(terraform -chdir="$WORK" init -backend=false -input=false -no-color 2>&1); then
+	if out=$(terraform -chdir="$WORK" validate -no-color 2>&1); then
+		ok "terraform validate"
+	else
+		note "terraform validate"; printf '%s\n' "$out" | sed 's/^/       /'
+	fi
+else
+	note "terraform init -backend=false"
+	printf '%s\n' "$initout" | grep -vE '^\s*$' | tail -12 | sed 's/^/       /'
+fi
+
+if command -v checkov >/dev/null; then
+	if checkov -d "$WORK" --quiet --compact >/dev/null 2>&1; then
+		ok "checkov"
+	else
+		note "checkov — rerun for detail: checkov -d $TARGET --compact"
+	fi
+else
+	skip "checkov not installed"
+fi
+
+if command -v tfsec >/dev/null; then
+	if tfsec "$WORK" --no-colour >/dev/null 2>&1; then ok "tfsec"; else note "tfsec — rerun: tfsec $TARGET"; fi
+else
+	skip "tfsec not installed"
+fi
+
+# --- Tier B: policy gate over a plan --------------------------------------
+
+hdr "Tier B — policy gate"
+
+command -v conftest >/dev/null || { skip "conftest not installed; tier B cannot run"; exit $FAILED; }
+
+if [ "$STATIC_ONLY" = 1 ]; then
+	skip "--static-only requested"
+	exit $FAILED
+fi
+
+if [ -z "$PLAN_JSON" ]; then
+	# A plan needs a writable backend. Override whatever the target declares so
+	# we never touch its real remote state.
+	cat > "$WORK/zz_tfgate_backend_override.tf" <<'OVERRIDE'
+terraform {
+  backend "local" {}
+}
+OVERRIDE
+	if ! terraform -chdir="$WORK" init -input=false >/dev/null 2>&1; then
+		note "terraform init (with local backend override) failed"
+		exit $FAILED
+	fi
+	# shellcheck disable=SC2086
+	if ! planout=$(terraform -chdir="$WORK" plan -input=false -lock=false \
+		$VAR_FILE ${EXTRA_VARS[@]+"${EXTRA_VARS[@]}"} -out=tfgate.binary -no-color 2>&1); then
+		note "terraform plan failed"
+		printf '%s\n' "$planout" | tail -20 | sed 's/^/       /'
+		if printf '%s' "$planout" | grep -q 'InvalidClientTokenId\|NoCredentialProviders\|ExpiredToken\|UnrecognizedClientException'; then
+			printf '\n\033[33m  This is the credential boundary, not a defect in the target.\033[0m\n'
+			printf '  The AWS provider resolves data sources at plan time. Either export\n'
+			printf '  read-only credentials, or pass --plan-json from a run that had them.\n'
+			printf '  For a credential-free check: tf-gate %s --static-only\n' "$TARGET"
+		fi
+		exit 1
+	fi
+	terraform -chdir="$WORK" show -json tfgate.binary > "$WORK/plan.json"
+	PLAN_JSON="$WORK/plan.json"
+fi
+
+if conftest test --policy "$POLICY_DIR" --all-namespaces "$PLAN_JSON"; then
+	ok "conftest policy gate"
+else
+	FAILED=1
+fi
+
+exit $FAILED

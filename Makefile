@@ -25,6 +25,11 @@ policy-test: ## Unit-test the rego policies (no AWS needed)
 .PHONY: check
 check: validate policy-test ## Everything runnable offline
 
+.PHONY: gate
+gate: ## Run the gate against another repo: make gate DIR=/path/to/root-module
+	@test -n "$(DIR)" || { echo "usage: make gate DIR=<terraform-root-module> [ARGS=--static-only]"; exit 2; }
+	bin/tf-gate "$(DIR)" $(ARGS)
+
 # --- Tier 2: needs AWS credentials, still $0 -------------------------------
 
 .PHONY: plan
