@@ -59,6 +59,35 @@ make plan ENV=ci  # plan and evaluate the policy gate (needs read-only AWS)
 make help
 ```
 
+## Reusing the gate on another repo
+
+`bin/tf-gate` points this repo's gate at any Terraform root module. The target
+is never modified — everything runs against a copy.
+
+```bash
+bin/tf-gate ../other-repo/infra --static-only          # no credentials needed
+bin/tf-gate ../other-repo/infra --var-file prod.tfvars # adds the policy gate
+make gate DIR=../other-repo/infra ARGS=--static-only
+```
+
+**Tier A is credential-free. Tier B is not, and cannot be made so.** The AWS
+provider resolves data sources at plan time: `data "aws_caller_identity"` calls
+STS, and no combination of `skip_credentials_validation`,
+`skip_requesting_account_id` or `skip_metadata_api_check` avoids it — those skip
+credential *validation*, not data-source *reads*. There is no offline path to a
+plan. Supply read-only credentials, or pass `--plan-json` from a run that had
+them.
+
+Relative module sources are handled: if the root module references
+`../../modules`, the script copies from the ancestor that covers it.
+
+**The policy set requires the target to declare `variable "environment"`.**
+Every durability rule is gated on `is_durable`, which is undefined without it —
+so those rules would silently not evaluate and the target would report green for
+reasons unrelated to compliance. `policy/lib.rego` fails closed on this rather
+than skipping quietly. Pass `--var environment=prod` if the target has no such
+variable.
+
 ## Design decisions worth knowing
 
 **KMS keys cannot be deleted immediately.** The minimum pending-deletion window
